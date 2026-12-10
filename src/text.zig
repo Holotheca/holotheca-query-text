@@ -39,6 +39,32 @@ fn fail(err: *HoloError, code: c_int, message: [*:0]const u8) c_int {
     return code;
 }
 
+// JSON string escaping: the needle comes from the request and is echoed back,
+// so it must be re-escaped before it becomes part of the response.
+fn jsonEscaped(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    for (input) |byte| {
+        switch (byte) {
+            '"' => try out.appendSlice(allocator, "\\\""),
+            '\\' => try out.appendSlice(allocator, "\\\\"),
+            '\n' => try out.appendSlice(allocator, "\\n"),
+            '\r' => try out.appendSlice(allocator, "\\r"),
+            '\t' => try out.appendSlice(allocator, "\\t"),
+            else => {
+                if (byte < 0x20) {
+                    var buffer: [6]u8 = undefined;
+                    const hex = std.fmt.bufPrint(&buffer, "\\u{x:0>4}", .{byte}) catch unreachable;
+                    try out.appendSlice(allocator, hex);
+                } else {
+                    try out.append(allocator, byte);
+                }
+            },
+        }
+    }
+    return out.toOwnedSlice(allocator);
+}
+
 export fn holotheca_plugin_query(
     host: *const HoloHostApi,
     request: [*:0]const u8,
@@ -76,10 +102,13 @@ export fn holotheca_plugin_query(
         }
     }
 
+    const escaped_needle = jsonEscaped(allocator, needle) catch return fail(err, 4, "out of memory");
+    defer allocator.free(escaped_needle);
+
     const out = std.fmt.allocPrint(
         allocator,
         "{{\"op\":\"filter\",\"count\":{d},\"needle\":\"{s}\"}}",
-        .{ count, needle },
+        .{ count, escaped_needle },
     ) catch return fail(err, 4, "out of memory");
     defer allocator.free(out);
 
