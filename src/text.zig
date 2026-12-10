@@ -21,7 +21,7 @@ const HoloHostApi = extern struct {
 };
 
 const manifest =
-    \\{"id":"query-text","kind":"query","version":"0.1.0","abi":1,
+    \\{"id":"query-text","kind":"operator","version":"0.1.0","abi":1,
     \\"capabilities":["text_search.v1"],
     \\"query_ops":["filter"]}
 ;
