@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Holotheca query plugin: text filter.
-// ABI: holotheca-spec/include/holotheca/plugin.h (v1).
+// ABI: holotheca-spec/include/holotheca/plugin.h (v2, binary data plane).
 
 const std = @import("std");
 
@@ -20,18 +20,42 @@ const HoloHostApi = extern struct {
     read_file: ?ReadFileFn,
 };
 
+const HoloCall = extern struct {
+    op_id: u32,
+    flags: u32,
+    args: ?[*]const u8,
+    args_len: usize,
+};
+
+const HoloResult = extern struct {
+    data: ?[*]u8,
+    len: usize,
+};
+
+const ABI: u32 = 2;
+const MAX_FIELD: u32 = 1024 * 1024;
+
 const manifest =
-    \\{"id":"query-text","kind":"operator","version":"0.1.0","abi":1,
+    \\{"id":"query-text","kind":"operator","version":"0.1.0","abi":2,
     \\"capabilities":["text_search.v1"],
     \\"query_ops":["filter"]}
 ;
 
 export fn holotheca_plugin_abi_version() callconv(.c) u32 {
-    return 1;
+    return ABI;
 }
 
 export fn holotheca_plugin_describe() callconv(.c) [*:0]const u8 {
     return manifest;
+}
+
+fn opId(name: []const u8) u32 {
+    var hash: u32 = 2166136261;
+    for (name) |byte| {
+        hash ^= byte;
+        hash *%= 16777619;
+    }
+    return hash;
 }
 
 fn fail(err: *HoloError, code: c_int, message: [*:0]const u8) c_int {
@@ -39,84 +63,60 @@ fn fail(err: *HoloError, code: c_int, message: [*:0]const u8) c_int {
     return code;
 }
 
-// JSON string escaping: the needle comes from the request and is echoed back,
-// so it must be re-escaped before it becomes part of the response.
-fn jsonEscaped(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(allocator);
-    for (input) |byte| {
-        switch (byte) {
-            '"' => try out.appendSlice(allocator, "\\\""),
-            '\\' => try out.appendSlice(allocator, "\\\\"),
-            '\n' => try out.appendSlice(allocator, "\\n"),
-            '\r' => try out.appendSlice(allocator, "\\r"),
-            '\t' => try out.appendSlice(allocator, "\\t"),
-            else => {
-                if (byte < 0x20) {
-                    var buffer: [6]u8 = undefined;
-                    const hex = std.fmt.bufPrint(&buffer, "\\u{x:0>4}", .{byte}) catch unreachable;
-                    try out.appendSlice(allocator, hex);
-                } else {
-                    try out.append(allocator, byte);
-                }
-            },
-        }
-    }
-    return out.toOwnedSlice(allocator);
+fn readU32(bytes: []const u8) u32 {
+    return @as(u32, bytes[0]) |
+        (@as(u32, bytes[1]) << 8) |
+        (@as(u32, bytes[2]) << 16) |
+        (@as(u32, bytes[3]) << 24);
 }
 
-export fn holotheca_plugin_query(
+export fn holotheca_plugin_call(
     host: *const HoloHostApi,
-    request: [*:0]const u8,
-    response: *?[*:0]u8,
+    call: *const HoloCall,
+    result: *HoloResult,
     err: *HoloError,
 ) callconv(.c) c_int {
-    response.* = null;
+    result.* = .{ .data = null, .len = 0 };
     err.* = .{ .code = 0, .message = null };
 
-    const allocator = std.heap.page_allocator;
-    const parsed = std.json.parseFromSlice(
-        std.json.Value,
-        allocator,
-        std.mem.span(request),
-        .{},
-    ) catch return fail(err, 1, "invalid JSON request");
-    defer parsed.deinit();
-
-    const root = parsed.value.object;
-    const op_value = root.get("op") orelse return fail(err, 1, "missing op");
-    if (!std.mem.eql(u8, op_value.string, "filter")) {
+    if (call.flags != 0) {
+        return fail(err, 1, "reserved flags must be zero");
+    }
+    if (call.op_id != opId("filter")) {
         return fail(err, 3, "unsupported op");
     }
-    const text_value = root.get("text") orelse return fail(err, 1, "missing text");
-    const needle_value = root.get("needle") orelse return fail(err, 1, "missing needle");
-    const text = text_value.string;
-    const needle = needle_value.string;
+    if (call.args == null or call.args_len < 8) {
+        return fail(err, 1, "filter expects needle and text");
+    }
+    const args = call.args.?[0..call.args_len];
+    const needle_len = readU32(args[0..4]);
+    if (needle_len > MAX_FIELD or 4 + needle_len + 4 > args.len) {
+        return fail(err, 1, "invalid needle length");
+    }
+    const needle = args[4 .. 4 + needle_len];
+    const text_offset = 4 + needle_len;
+    const text_len = readU32(args[text_offset .. text_offset + 4]);
+    if (text_len > MAX_FIELD or text_offset + 4 + text_len != args.len) {
+        return fail(err, 1, "invalid text length");
+    }
+    const text = args[text_offset + 4 ..][0..text_len];
 
-    var count: usize = 0;
+    var count: u32 = 0;
     if (needle.len > 0) {
         var cursor: usize = 0;
         while (std.mem.indexOfPos(u8, text, cursor, needle)) |hit| {
-            count += 1;
+            count +%= 1;
             cursor = hit + needle.len;
         }
     }
 
-    const escaped_needle = jsonEscaped(allocator, needle) catch return fail(err, 4, "out of memory");
-    defer allocator.free(escaped_needle);
-
-    const out = std.fmt.allocPrint(
-        allocator,
-        "{{\"op\":\"filter\",\"count\":{d},\"needle\":\"{s}\"}}",
-        .{ count, escaped_needle },
-    ) catch return fail(err, 4, "out of memory");
-    defer allocator.free(out);
-
     const alloc_fn = host.alloc orelse return fail(err, 4, "host alloc unavailable");
-    const raw = alloc_fn(host.ctx, out.len + 1) orelse return fail(err, 4, "host alloc failed");
-    const out_bytes: [*]u8 = @ptrCast(raw);
-    @memcpy(out_bytes[0..out.len], out);
-    out_bytes[out.len] = 0;
-    response.* = @ptrCast(out_bytes);
+    const raw = alloc_fn(host.ctx, 4) orelse return fail(err, 4, "host alloc failed");
+    const out: [*]u8 = @ptrCast(raw);
+    out[0] = @truncate(count);
+    out[1] = @truncate(count >> 8);
+    out[2] = @truncate(count >> 16);
+    out[3] = @truncate(count >> 24);
+    result.* = .{ .data = out, .len = 4 };
     return 0;
 }
