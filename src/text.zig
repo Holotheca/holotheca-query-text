@@ -12,12 +12,14 @@ const HoloError = extern struct {
 const AllocFn = *const fn (?*anyopaque, usize) callconv(.c) ?*anyopaque;
 const FreeFn = *const fn (?*anyopaque, ?*anyopaque) callconv(.c) void;
 const ReadFileFn = *const fn (?*anyopaque, [*:0]const u8, *?[*]u8, *usize) callconv(.c) c_int;
+const ReadAtFn = *const fn (?*anyopaque, [*:0]const u8, usize, usize, *?[*]u8, *usize) callconv(.c) c_int;
 
 const HoloHostApi = extern struct {
     ctx: ?*anyopaque,
     alloc: ?AllocFn,
     free: ?FreeFn,
     read_file: ?ReadFileFn,
+    read_at: ?ReadAtFn,
 };
 
 const HoloCall = extern struct {
@@ -32,11 +34,11 @@ const HoloResult = extern struct {
     len: usize,
 };
 
-const ABI: u32 = 2;
+const ABI: u32 = 3;
 const MAX_FIELD: u32 = 1024 * 1024;
 
 const manifest =
-    \\{"id":"query-text","kind":"operator","version":"0.1.0","abi":2,
+    \\{"id":"query-text","kind":"operator","version":"0.1.0","abi":3,
     \\"capabilities":["text_search.v1"],
     \\"query_ops":["filter","probe","absent"]}
 ;
