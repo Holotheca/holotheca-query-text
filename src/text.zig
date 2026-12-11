@@ -38,7 +38,7 @@ const MAX_FIELD: u32 = 1024 * 1024;
 const manifest =
     \\{"id":"query-text","kind":"operator","version":"0.1.0","abi":2,
     \\"capabilities":["text_search.v1"],
-    \\"query_ops":["filter"]}
+    \\"query_ops":["filter","probe"]}
 ;
 
 export fn holotheca_plugin_abi_version() callconv(.c) u32 {
@@ -70,6 +70,39 @@ fn readU32(bytes: []const u8) u32 {
         (@as(u32, bytes[3]) << 24);
 }
 
+fn putU32(bytes: []u8, value: u32) void {
+    bytes[0] = @truncate(value);
+    bytes[1] = @truncate(value >> 8);
+    bytes[2] = @truncate(value >> 16);
+    bytes[3] = @truncate(value >> 24);
+}
+
+fn respondCaps(
+    host: *const HoloHostApi,
+    result: *HoloResult,
+    names: []const []const u8,
+    err: *HoloError,
+) c_int {
+    var total: usize = 4;
+    for (names) |name| {
+        total += 2 + name.len;
+    }
+    const alloc_fn = host.alloc orelse return fail(err, 4, "host alloc unavailable");
+    const raw = alloc_fn(host.ctx, total) orelse return fail(err, 4, "host alloc failed");
+    const out: [*]u8 = @ptrCast(raw);
+    putU32(out[0..4], @intCast(names.len));
+    var position: usize = 4;
+    for (names) |name| {
+        out[position] = @truncate(name.len);
+        out[position + 1] = @truncate(name.len >> 8);
+        position += 2;
+        @memcpy(out[position .. position + name.len], name);
+        position += name.len;
+    }
+    result.* = .{ .data = out, .len = total };
+    return 0;
+}
+
 export fn holotheca_plugin_call(
     host: *const HoloHostApi,
     call: *const HoloCall,
@@ -81,6 +114,12 @@ export fn holotheca_plugin_call(
 
     if (call.flags != 0) {
         return fail(err, 1, "reserved flags must be zero");
+    }
+    if (call.op_id == opId("probe")) {
+        if (call.args != null and call.args_len != 0) {
+            return fail(err, 1, "probe takes no args");
+        }
+        return respondCaps(host, result, &.{"text_search.v1"}, err);
     }
     if (call.op_id != opId("filter")) {
         return fail(err, 3, "unsupported op");
