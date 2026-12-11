@@ -38,7 +38,7 @@ const MAX_FIELD: u32 = 1024 * 1024;
 const manifest =
     \\{"id":"query-text","kind":"operator","version":"0.1.0","abi":2,
     \\"capabilities":["text_search.v1"],
-    \\"query_ops":["filter","probe"]}
+    \\"query_ops":["filter","probe","absent"]}
 ;
 
 export fn holotheca_plugin_abi_version() callconv(.c) u32 {
@@ -120,6 +120,13 @@ export fn holotheca_plugin_call(
             return fail(err, 1, "probe takes no args");
         }
         return respondCaps(host, result, &.{"text_search.v1"}, err);
+    }
+    if (call.op_id == opId("absent")) {
+        if (call.args != null and call.args_len != 0) {
+            return fail(err, 1, "absent takes no args");
+        }
+        // No declared capability is known to be unavailable here.
+        return respondCaps(host, result, &.{}, err);
     }
     if (call.op_id != opId("filter")) {
         return fail(err, 3, "unsupported op");
