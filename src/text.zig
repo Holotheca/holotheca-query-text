@@ -1,170 +1,232 @@
 // SPDX-License-Identifier: Apache-2.0
-// Holotheca query plugin: text filter.
-// ABI: holotheca-spec/include/holotheca/plugin.h (v2, binary data plane).
+// Holotheca query plugin: text filter (docs/ops-v1.md `filter`).
+//
+// ABI and primitives come from the SDK module; the op layout below is this
+// operator's own contract.
 
 const std = @import("std");
+const sdk = @import("holo_sdk");
 
-const HoloError = extern struct {
-    code: c_int,
-    message: ?[*:0]const u8,
-};
-
-const AllocFn = *const fn (?*anyopaque, usize) callconv(.c) ?*anyopaque;
-const FreeFn = *const fn (?*anyopaque, ?*anyopaque) callconv(.c) void;
-const ReadFileFn = *const fn (?*anyopaque, [*:0]const u8, *?[*]u8, *usize) callconv(.c) c_int;
-const ReadAtFn = *const fn (?*anyopaque, [*:0]const u8, usize, usize, *?[*]u8, *usize) callconv(.c) c_int;
-
-const HoloHostApi = extern struct {
-    ctx: ?*anyopaque,
-    alloc: ?AllocFn,
-    free: ?FreeFn,
-    read_file: ?ReadFileFn,
-    read_at: ?ReadAtFn,
-};
-
-const HoloCall = extern struct {
-    op_id: u32,
-    flags: u32,
-    args: ?[*]const u8,
-    args_len: usize,
-};
-
-const HoloResult = extern struct {
-    data: ?[*]u8,
-    len: usize,
-};
-
-const ABI: u32 = 3;
 const MAX_FIELD: u32 = 1024 * 1024;
 
 const manifest =
-    \\{"id":"query-text","kind":"operator","version":"0.1.0","abi":3,
+    \\{"id":"query-text","kind":"operator","version":"0.1.0","abi":4,
     \\"capabilities":["text_search.v1"],
     \\"query_ops":["filter","probe","absent"]}
 ;
 
 export fn holotheca_plugin_abi_version() callconv(.c) u32 {
-    return ABI;
+    return sdk.abi;
 }
 
 export fn holotheca_plugin_describe() callconv(.c) [*:0]const u8 {
     return manifest;
 }
 
-fn opId(name: []const u8) u32 {
-    var hash: u32 = 2166136261;
-    for (name) |byte| {
-        hash ^= byte;
-        hash *%= 16777619;
+/// Counts non-overlapping occurrences: after a hit the scan continues past
+/// the whole needle (`cursor = hit + needle.len`).
+pub fn countOccurrences(needle: []const u8, text: []const u8) u32 {
+    if (needle.len == 0) return 0;
+    var count: u32 = 0;
+    var cursor: usize = 0;
+    while (std.mem.indexOfPos(u8, text, cursor, needle)) |hit| {
+        count +%= 1;
+        cursor = hit + needle.len;
     }
-    return hash;
-}
-
-fn fail(err: *HoloError, code: c_int, message: [*:0]const u8) c_int {
-    err.* = .{ .code = code, .message = message };
-    return code;
-}
-
-fn readU32(bytes: []const u8) u32 {
-    return @as(u32, bytes[0]) |
-        (@as(u32, bytes[1]) << 8) |
-        (@as(u32, bytes[2]) << 16) |
-        (@as(u32, bytes[3]) << 24);
-}
-
-fn putU32(bytes: []u8, value: u32) void {
-    bytes[0] = @truncate(value);
-    bytes[1] = @truncate(value >> 8);
-    bytes[2] = @truncate(value >> 16);
-    bytes[3] = @truncate(value >> 24);
-}
-
-fn respondCaps(
-    host: *const HoloHostApi,
-    result: *HoloResult,
-    names: []const []const u8,
-    err: *HoloError,
-) c_int {
-    var total: usize = 4;
-    for (names) |name| {
-        total += 2 + name.len;
-    }
-    const alloc_fn = host.alloc orelse return fail(err, 4, "host alloc unavailable");
-    const raw = alloc_fn(host.ctx, total) orelse return fail(err, 4, "host alloc failed");
-    const out: [*]u8 = @ptrCast(raw);
-    putU32(out[0..4], @intCast(names.len));
-    var position: usize = 4;
-    for (names) |name| {
-        out[position] = @truncate(name.len);
-        out[position + 1] = @truncate(name.len >> 8);
-        position += 2;
-        @memcpy(out[position .. position + name.len], name);
-        position += name.len;
-    }
-    result.* = .{ .data = out, .len = total };
-    return 0;
+    return count;
 }
 
 export fn holotheca_plugin_call(
-    host: *const HoloHostApi,
-    call: *const HoloCall,
-    result: *HoloResult,
-    err: *HoloError,
-) callconv(.c) c_int {
-    result.* = .{ .data = null, .len = 0 };
+    host: *const sdk.HostApi,
+    call: *const sdk.Call,
+    result: *sdk.Result,
+    err: *sdk.ErrorInfo,
+) callconv(.c) i32 {
+    sdk.raw.holo_sdk_result_clear(result);
     err.* = .{ .code = 0, .message = null };
-
     if (call.flags != 0) {
-        return fail(err, 1, "reserved flags must be zero");
+        return sdk.fail(err, sdk.INVALID, "reserved flags must be zero");
     }
-    if (call.op_id == opId("probe")) {
-        if (call.args != null and call.args_len != 0) {
-            return fail(err, 1, "probe takes no args");
+    const h = sdk.Host.init(host);
+
+    if (call.op_id == sdk.ops.probe) {
+        if (call.args_len != 0) {
+            return sdk.fail(err, sdk.INVALID, "probe takes no args");
         }
-        return respondCaps(host, result, &.{"text_search.v1"}, err);
+        return h.writeNames(&.{"text_search.v1"}, result, err);
     }
-    if (call.op_id == opId("absent")) {
-        if (call.args != null and call.args_len != 0) {
-            return fail(err, 1, "absent takes no args");
+    if (call.op_id == sdk.ops.absent) {
+        if (call.args_len != 0) {
+            return sdk.fail(err, sdk.INVALID, "absent takes no args");
         }
         // No declared capability is known to be unavailable here.
-        return respondCaps(host, result, &.{}, err);
+        return h.writeNames(&.{}, result, err);
     }
-    if (call.op_id != opId("filter")) {
-        return fail(err, 3, "unsupported op");
+    if (call.op_id != sdk.ops.filter) {
+        return sdk.fail(err, sdk.UNSUPPORTED, "unsupported op");
     }
     if (call.args == null or call.args_len < 8) {
-        return fail(err, 1, "filter expects needle and text");
+        return sdk.fail(err, sdk.INVALID, "filter expects needle and text");
     }
-    const args = call.args.?[0..call.args_len];
-    const needle_len = readU32(args[0..4]);
+    const args = call.args[0..call.args_len];
+    const needle_len = sdk.readU32le(args[0..4]);
     if (needle_len > MAX_FIELD or 4 + needle_len + 4 > args.len) {
-        return fail(err, 1, "invalid needle length");
+        return sdk.fail(err, sdk.INVALID, "invalid needle length");
     }
     const needle = args[4 .. 4 + needle_len];
     const text_offset = 4 + needle_len;
-    const text_len = readU32(args[text_offset .. text_offset + 4]);
+    const text_len = sdk.readU32le(args[text_offset .. text_offset + 4]);
     if (text_len > MAX_FIELD or text_offset + 4 + text_len != args.len) {
-        return fail(err, 1, "invalid text length");
+        return sdk.fail(err, sdk.INVALID, "invalid text length");
     }
     const text = args[text_offset + 4 ..][0..text_len];
 
-    var count: u32 = 0;
-    if (needle.len > 0) {
-        var cursor: usize = 0;
-        while (std.mem.indexOfPos(u8, text, cursor, needle)) |hit| {
-            count +%= 1;
-            cursor = hit + needle.len;
-        }
-    }
+    const rc = h.setResult(4, result, err, "host alloc failed");
+    if (rc != sdk.OK) return rc;
+    sdk.writeU32le(result.data[0..4], countOccurrences(needle, text));
+    return sdk.OK;
+}
 
-    const alloc_fn = host.alloc orelse return fail(err, 4, "host alloc unavailable");
-    const raw = alloc_fn(host.ctx, 4) orelse return fail(err, 4, "host alloc failed");
-    const out: [*]u8 = @ptrCast(raw);
-    out[0] = @truncate(count);
-    out[1] = @truncate(count >> 8);
-    out[2] = @truncate(count >> 16);
-    out[3] = @truncate(count >> 24);
-    result.* = .{ .data = out, .len = 4 };
-    return 0;
+// ---------------------------------------------------------------- tests
+fn fakeAlloc(ctx: ?*anyopaque, len: usize) callconv(.c) ?*anyopaque {
+    _ = ctx;
+    return std.c.malloc(if (len == 0) 1 else len);
+}
+
+fn fakeFree(ctx: ?*anyopaque, ptr: ?*anyopaque) callconv(.c) void {
+    _ = ctx;
+    std.c.free(ptr);
+}
+
+fn testHost() sdk.HostApi {
+    return .{ .ctx = null, .alloc = fakeAlloc, .free = fakeFree, .read_file = null, .read_at = null };
+}
+
+fn callWith(api: *const sdk.HostApi, op: []const u8, args: []const u8, result: *sdk.Result, err: *sdk.ErrorInfo) i32 {
+    var request = sdk.Call{
+        .op_id = sdk.opIdRuntime(op),
+        .flags = 0,
+        .args = if (args.len == 0) null else args.ptr,
+        .args_len = args.len,
+    };
+    return holotheca_plugin_call(api, &request, result, err);
+}
+
+fn filterArgs(allocator: std.mem.Allocator, needle: []const u8, text: []const u8) ![]u8 {
+    const total = 4 + needle.len + 4 + text.len;
+    const buffer = try allocator.alloc(u8, total);
+    sdk.writeU32le(buffer[0..4], @intCast(needle.len));
+    @memcpy(buffer[4 .. 4 + needle.len], needle);
+    sdk.writeU32le(buffer[4 + needle.len ..][0..4], @intCast(text.len));
+    @memcpy(buffer[8 + needle.len ..][0..text.len], text);
+    return buffer;
+}
+
+test "the manifest agrees with the header ABI" {
+    const text = std.mem.span(holotheca_plugin_describe());
+    try std.testing.expect(std.mem.indexOf(u8, text, "\"abi\":4") != null);
+    try std.testing.expectEqual(@as(u32, 4), sdk.abi);
+}
+
+test "probe and absent frames" {
+    var api = testHost();
+    var result = sdk.Result{};
+    var err = sdk.ErrorInfo{};
+    try std.testing.expectEqual(sdk.OK, callWith(&api, "probe", "", &result, &err));
+    defer api.free.?(api.ctx, @ptrCast(result.data));
+    var names = sdk.Names.open(result.data[0..result.len]) orelse return error.BadFrame;
+    try std.testing.expectEqualStrings("text_search.v1", names.next().?);
+
+    try std.testing.expectEqual(sdk.OK, callWith(&api, "absent", "", &result, &err));
+    try std.testing.expectEqual(@as(u32, 0), sdk.readU32le(result.data[0..4]));
+}
+
+test "filter counts occurrences and ignores overlaps past a hit" {
+    var api = testHost();
+    var result = sdk.Result{};
+    var err = sdk.ErrorInfo{};
+    const allocator = std.testing.allocator;
+
+    const args = try filterArgs(allocator, "abc", "abcabc");
+    defer allocator.free(args);
+    try std.testing.expectEqual(sdk.OK, callWith(&api, "filter", args, &result, &err));
+    defer api.free.?(api.ctx, @ptrCast(result.data));
+    try std.testing.expectEqual(@as(u32, 2), sdk.readU32le(result.data[0..4]));
+
+    // "aaa" with needle "aa": one non-overlapping hit (the scan resumes after it).
+    const overlapping = try filterArgs(allocator, "aa", "aaa");
+    defer allocator.free(overlapping);
+    try std.testing.expectEqual(sdk.OK, callWith(&api, "filter", overlapping, &result, &err));
+    try std.testing.expectEqual(@as(u32, 1), sdk.readU32le(result.data[0..4]));
+
+    // An empty needle is not an error; it counts zero.
+    const empty = try filterArgs(allocator, "", "abc");
+    defer allocator.free(empty);
+    try std.testing.expectEqual(sdk.OK, callWith(&api, "filter", empty, &result, &err));
+    try std.testing.expectEqual(@as(u32, 0), sdk.readU32le(result.data[0..4]));
+}
+
+test "filter rejects length mismatches and oversized fields" {
+    var api = testHost();
+    var result = sdk.Result{};
+    var err = sdk.ErrorInfo{};
+    const allocator = std.testing.allocator;
+
+    const good = try filterArgs(allocator, "abc", "abc");
+    defer allocator.free(good);
+    // Declared needle longer than the buffer.
+    const bad_needle = try allocator.dupe(u8, good);
+    defer allocator.free(bad_needle);
+    sdk.writeU32le(bad_needle[0..4], 99);
+    try std.testing.expectEqual(sdk.INVALID, callWith(&api, "filter", bad_needle, &result, &err));
+    try std.testing.expectEqualStrings("invalid needle length", std.mem.span(err.message.?));
+
+    // Text length that does not add up to the argument length.
+    const bad_text = try allocator.dupe(u8, good);
+    defer allocator.free(bad_text);
+    sdk.writeU32le(bad_text[7..11], 1);
+    try std.testing.expectEqual(sdk.INVALID, callWith(&api, "filter", bad_text, &result, &err));
+    try std.testing.expectEqualStrings("invalid text length", std.mem.span(err.message.?));
+
+    // A field over the 1 MiB cap is refused before any allocation.
+    const huge = try allocator.alloc(u8, 4 + 1 + 4);
+    defer allocator.free(huge);
+    sdk.writeU32le(huge[0..4], 1024 * 1024 + 1);
+    try std.testing.expectEqual(sdk.INVALID, callWith(&api, "filter", huge, &result, &err));
+
+    try std.testing.expectEqual(sdk.INVALID, callWith(&api, "filter", &[_]u8{ 0, 0 }, &result, &err));
+    try std.testing.expectEqualStrings("filter expects needle and text", std.mem.span(err.message.?));
+    try std.testing.expectEqual(sdk.UNSUPPORTED, callWith(&api, "get_page", "", &result, &err));
+}
+
+test "a field exactly at the 1 MiB bound is accepted" {
+    var api = testHost();
+    var result = sdk.Result{};
+    var err = sdk.ErrorInfo{};
+    const allocator = std.testing.allocator;
+    const bound: usize = 1024 * 1024;
+    const args = try allocator.alloc(u8, 4 + 1 + 4 + bound);
+    defer allocator.free(args);
+    sdk.writeU32le(args[0..4], 1);
+    args[4] = 'a';
+    sdk.writeU32le(args[5..9], @intCast(bound));
+    @memset(args[9 .. 9 + bound], 'a');
+    try std.testing.expectEqual(sdk.OK, callWith(&api, "filter", args, &result, &err));
+    defer api.free.?(api.ctx, @ptrCast(result.data));
+    try std.testing.expectEqual(@as(u32, @intCast(bound)), sdk.readU32le(result.data[0..4]));
+}
+
+test "countOccurrences matches a byte scan" {
+    const cases = [_]struct { needle: []const u8, text: []const u8, want: u32 }{
+        .{ .needle = "a", .text = "aaaa", .want = 4 },
+        .{ .needle = "aa", .text = "aaaa", .want = 2 },
+        .{ .needle = "ab", .text = "ababab", .want = 3 },
+        .{ .needle = "abc", .text = "xabcx", .want = 1 },
+        .{ .needle = "zzz", .text = "abc", .want = 0 },
+        .{ .needle = "", .text = "abc", .want = 0 },
+        .{ .needle = "国", .text = "中国中国", .want = 2 },
+    };
+    for (cases) |case| {
+        try std.testing.expectEqual(case.want, countOccurrences(case.needle, case.text));
+    }
 }

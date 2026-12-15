@@ -1,0 +1,7 @@
+{
+  "id": "unit-text",
+  "kind": "unit",
+  "version": "0.1.0",
+  "driver": "query-text",
+  "payload": "payload.txt"
+}
